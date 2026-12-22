@@ -16,7 +16,9 @@ export type SessionRow = {
 
 export type GitInfo = { isRepo: boolean; branch: string; remote: string; changed: number; ahead: number }
 
-export type Snapshot = { rows: SessionRow[]; git: Record<string, GitInfo>; at: number; error: string }
+export type IdleFolder = { path: string; git: GitInfo; modified: string }
+
+export type Snapshot = { rows: SessionRow[]; git: Record<string, GitInfo>; idle: IdleFolder[]; root: string; at: number; error: string }
 
 declare module 'claude-code' {
   interface PluginState {

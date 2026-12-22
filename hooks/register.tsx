@@ -1,14 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { Register, EngineInterface, RenderChildren } from 'claude-code'
 
-import type { GitInfo, SessionRow, Snapshot } from '../types'
+import type { GitInfo, IdleFolder, SessionRow, Snapshot } from '../types'
 
 const PANE = 'session-map'
 const SERVER = 'ccd_session_mgmt'
 const REFRESH_MS = 20000
 
 const snapshot = atom({ plugin: 'session-map', key: 'snapshot' } as const,
-  { rows: [], git: {}, at: 0, error: '' } as Snapshot, { shape: 'snapshot-2' })
+  { rows: [], git: {}, idle: [], root: '', at: 0, error: '' } as Snapshot, { shape: 'snapshot-3' })
 // How cards are grouped: 'folder', 'env' or 'group'.
 const view = atom({ plugin: 'session-map', key: 'view' } as const, 'folder', { shape: 'view-1' })
 // Which sessions show: 'all', 'attention' (needs you or failed) or 'active' (not idle).
@@ -89,6 +89,22 @@ async function gitInfo($: EngineInterface, cwd: string): Promise<GitInfo> {
   }
 }
 
+// Folders under ~/GitHub: each top-level folder, plus git repos nested up to 4 deep.
+async function scanRoot($: EngineInterface): Promise<{ root: string; folders: { path: string; modified: string }[] }> {
+  const script = 'R="$HOME/GitHub"; [ -d "$R" ] || exit 0; echo "$R"; '
+    + '{ find "$R" -mindepth 1 -maxdepth 1 -type d ! -name ".*"; '
+    + 'find "$R" -mindepth 2 -maxdepth 4 -name .git -prune -exec dirname {} \\; ; } | sort -u | '
+    + 'while read -r d; do printf "%s\t%s\n" "$(stat -f %m "$d" 2>/dev/null || echo 0)" "$d"; done'
+  const out = await $.process.run(['sh', '-c', script], { timeoutMs: 8000 })
+  const lines = out.stdout.split('\n').filter(Boolean)
+  const root = lines.shift() ?? ''
+  const folders = lines.map(l => {
+    const [m, ...rest] = l.split('\t')
+    return { path: rest.join('\t'), modified: new Date(Number(m) * 1000).toISOString() }
+  }).filter(f => f.path)
+  return { root, folders }
+}
+
 async function refresh($: EngineInterface): Promise<void> {
   try {
     const list = parseJson(await $.mcp.call(SERVER, 'list_sessions', { limit: 100 })) as Raw[]
@@ -103,8 +119,29 @@ async function refresh($: EngineInterface): Promise<void> {
     for (const cwd of new Set(rows.map(r => r.cwd))) {
       if (cwd && !cwd.includes('/scratch-workspaces/') && rows.find(r => r.cwd === cwd)?.env.startsWith('Local')) git[cwd] = await gitInfo($, cwd)
     }
+    // Folders under ~/GitHub that no session works in (or above, or below).
+    const idle: IdleFolder[] = []
+    let root = ''
+    try {
+      const scan = await scanRoot($)
+      root = scan.root
+      const used = rows.map(r => r.cwd).filter(Boolean)
+      const touches = (p: string) => used.some(c => c === p || c.startsWith(p + '/') || p.startsWith(c + '/'))
+      for (const f of scan.folders.slice(0, 80)) {
+        if (touches(f.path)) continue
+        idle.push({ path: f.path, modified: f.modified, git: git[f.path] ?? await gitInfo($, f.path) })
+      }
+      // A top-level folder whose nested repo is listed is just a container: drop it.
+      for (let i = idle.length - 1; i >= 0; i--) {
+        const p = idle[i].path
+        if (!idle[i].git.isRepo && idle.some(o => o.path.startsWith(p + '/'))) idle.splice(i, 1)
+      }
+      idle.sort((a, b) => b.modified.localeCompare(a.modified))
+    } catch {
+      // No ~/GitHub, or the scan failed: show nothing for it.
+    }
     const at = await $.clock.now()
-    await update($, snapshot, () => ({ rows, git, at, error: '' }))
+    await update($, snapshot, () => ({ rows, git, idle, root, at, error: '' }))
   } catch (err) {
     const at = await $.clock.now()
     const msg = err instanceof Error ? err.message : String(err)
@@ -402,6 +439,39 @@ export const register: Register = on => {
             </Box>
           )
         })}
+
+        {(snap.idle ?? []).length > 0 && (() => {
+          const id = 'idle-folders'
+          const isOpen = !folded.has(id)
+          const list = snap.idle
+          const home = (snap.root || '').replace(/\/GitHub$/, '')
+          const short = (p: string) => (home ? p.replace(home, '~') : p)
+          const table = [
+            '| Folder | Repository | Branch | Status | Last changed |',
+            '|---|---|---|---|---|',
+            ...list.map(f => {
+              const g = f.git
+              const repo = !g.isRepo ? 'Not a git repo'
+                : /^[\w.-]+\/[\w.-]+$/.test(g.remote) ? `[${g.remote}](https://github.com/${g.remote})`
+                : g.remote ? cell(g.remote) : 'Local only (no remote)'
+              const status = !g.isRepo ? '—'
+                : [g.changed ? `${g.changed} uncommitted` : 'clean', g.ahead ? `${g.ahead} unpushed` : ''].filter(Boolean).join(', ')
+              return `| \`${cell(short(f.path))}\` | ${repo} | ${g.isRepo ? `\`${cell(g.branch)}\`` : '—'} | ${status} | ${ago(f.modified, now) || '—'} |`
+            }),
+          ].join('\n')
+          return (
+            <Box key="sec-idle" flexDirection="column" gap={0.5}>
+              <Button key="fold-idle" plain onPress={() =>
+                update($, collapsed, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))}>
+                <Text bold>
+                  {isOpen ? '▾' : '▸'} Folders in {short(snap.root)} with no sessions
+                  <Text dimColor>  ({list.length})</Text>
+                </Text>
+              </Button>
+              {isOpen && <Markdown key="table-idle" text={table} />}
+            </Box>
+          )
+        })()}
       </Box>
     )
   })
