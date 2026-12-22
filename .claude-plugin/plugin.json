@@ -1,1 +1,1 @@
-{ "name": "session-map", "version": "0.1.0", "description": "Live pane of your Claude Code sessions grouped by project folder, with environment, group, state and links", "types": "./types/index.d.ts" }
+{ "name": "session-map", "version": "0.1.1", "description": "Live pane of your Claude Code sessions grouped by project folder, with environment, group, state and links", "types": "./types/index.d.ts" }

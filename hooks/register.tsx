@@ -20,7 +20,7 @@ const sides = atom({ plugin: 'session-map', key: 'sides' } as const, false, { sh
 const groupBy = atom({ plugin: 'session-map', key: 'groupBy' } as const, 'folder', { shape: 'groupBy-1' })
 const collapsed = atom({ plugin: 'session-map', key: 'collapsed' } as const, [] as string[], { shape: 'collapsed-1' })
 const columns = atom({ plugin: 'session-map', key: 'columns' } as const,
-  ['session', 'state', 'group', 'env', 'folder', 'branch', 'pr', 'sides', 'active'] as string[], { shape: 'columns-1' })
+  ['session', 'state', 'group', 'env', 'repo', 'folder', 'branch', 'pr', 'sides', 'active'] as string[], { shape: 'columns-2' })
 const editCols = atom({ plugin: 'session-map', key: 'editCols' } as const, false, { shape: 'editCols-1' })
 const filter = atom({ plugin: 'session-map', key: 'filter' } as const, 'all', { shape: 'filter-1' })
 
@@ -209,6 +209,20 @@ export const register: Register = on => {
         ? `[#${num}](https://github.com/${remote}/pull/${num}) ${status}`
         : cell(r.pr)
     }
+    // The folder's GitHub repository (owner/name), read from its origin remote.
+    const repoName = (r: SessionRow) => {
+      const g = git[r.cwd]
+      if (r.cwd.includes('/scratch-workspaces/')) return 'No repository'
+      if (!g) return 'Not checked'
+      if (!g.isRepo) return 'Not a git repo'
+      return g.remote || 'Local only (no remote)'
+    }
+    const repoCell = (r: SessionRow) => {
+      const remote = git[r.cwd]?.remote ?? ''
+      return /^[\w.-]+\/[\w.-]+$/.test(remote)
+        ? `[${remote}](https://github.com/${remote})`
+        : cell(repoName(r))
+    }
     const branchCell = (r: SessionRow) => {
       const g = git[r.cwd]
       if (r.branch) return `\`${cell(r.branch)}\``
@@ -226,6 +240,7 @@ export const register: Register = on => {
       state: { title: 'State', get: r => STATE_LABEL[r.state] ?? cell(r.state) },
       group: { title: 'Group', get: r => cell(r.group || 'Ungrouped') },
       env: { title: 'Environment', get: r => cell(r.env) },
+      repo: { title: 'Repository', get: repoCell },
       folder: { title: 'Folder', get: r => r.cwd.includes('/scratch-workspaces/') ? 'No folder (temporary)' : `\`${cell(folderLabel(r.cwd))}\`` },
       branch: { title: 'Branch', get: branchCell },
       pr: { title: 'PR', get: prLink },
@@ -247,6 +262,7 @@ export const register: Register = on => {
     const GROUPS: Record<string, { title: string; key: (r: SessionRow) => string }> = {
       none: { title: 'None', key: () => 'All sessions' },
       folder: { title: 'Folder', key: r => r.cwd.includes('/scratch-workspaces/') ? 'No folder (temporary)' : folderLabel(r.cwd) },
+      repo: { title: 'Repository', key: r => repoName(r) },
       branch: { title: 'Branch', key: r => r.branch || (git[r.cwd]?.isRepo ? git[r.cwd].branch : 'No branch') },
       group: { title: 'Group', key: r => r.group || 'Ungrouped' },
       env: { title: 'Environment', key: r => r.env },
@@ -350,7 +366,7 @@ export const register: Register = on => {
                 ))}
               </Box>
             )}
-            <Button key="reset-cols" onPress={() => setOrder(['session', 'state', 'group', 'env', 'folder', 'branch', 'pr', 'sides', 'active'])}>Reset columns</Button>
+            <Button key="reset-cols" onPress={() => setOrder(['session', 'state', 'group', 'env', 'repo', 'folder', 'branch', 'pr', 'sides', 'active'])}>Reset columns</Button>
           </Box>
         )}
 
