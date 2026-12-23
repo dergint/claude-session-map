@@ -22,6 +22,6 @@ export type Snapshot = { rows: SessionRow[]; git: Record<string, GitInfo>; idle:
 
 declare module 'claude-code' {
   interface PluginState {
-    'session-map': { snapshot: Shaped<Snapshot>; view: Shaped<string>; filter: Shaped<string>; expanded: Shaped<string[]>; sides: Shaped<boolean>; groupBy: Shaped<string>; collapsed: Shaped<string[]>; columns: Shaped<string[]>; editCols: Shaped<boolean> }
+    'session-map': { snapshot: Shaped<Snapshot>; filter: Shaped<string>; sides: Shaped<boolean>; groupBy: Shaped<string>; collapsed: Shaped<string[]>; columns: Shaped<string[]>; editCols: Shaped<boolean> }
   }
 }

@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register, EngineInterface, RenderChildren } from 'claude-code'
+import type { Register, EngineInterface } from 'claude-code'
 
 import type { GitInfo, IdleFolder, SessionRow, Snapshot } from '../types'
 
@@ -9,11 +9,6 @@ const REFRESH_MS = 20000
 
 const snapshot = atom({ plugin: 'session-map', key: 'snapshot' } as const,
   { rows: [], git: {}, idle: [], root: '', at: 0, error: '' } as Snapshot, { shape: 'snapshot-3' })
-// How cards are grouped: 'folder', 'env' or 'group'.
-const view = atom({ plugin: 'session-map', key: 'view' } as const, 'folder', { shape: 'view-1' })
-// Which sessions show: 'all', 'attention' (needs you or failed) or 'active' (not idle).
-// Sessions whose side chats are shown, by id.
-const expanded = atom({ plugin: 'session-map', key: 'expanded' } as const, [] as string[], { shape: 'expanded-1' })
 // Whether side chats are listed as rows under their session.
 const sides = atom({ plugin: 'session-map', key: 'sides' } as const, false, { shape: 'sides-1' })
 // Table layout: what rows are grouped by, which groups are folded, which columns show in what order.
@@ -22,12 +17,15 @@ const collapsed = atom({ plugin: 'session-map', key: 'collapsed' } as const, [] 
 const columns = atom({ plugin: 'session-map', key: 'columns' } as const,
   ['session', 'state', 'group', 'env', 'repo', 'folder', 'branch', 'pr', 'sides', 'active'] as string[], { shape: 'columns-2' })
 const editCols = atom({ plugin: 'session-map', key: 'editCols' } as const, false, { shape: 'editCols-1' })
+// Which sessions show: 'all', 'attention' (needs you or failed) or 'active' (not idle).
 const filter = atom({ plugin: 'session-map', key: 'filter' } as const, 'all', { shape: 'filter-1' })
 
 type Raw = Record<string, unknown>
 
 function str(v: unknown): string {
-  return typeof v === 'string' ? v : typeof v === 'number' ? String(v) : ''
+  if (typeof v === 'string') return v
+  if (typeof v === 'number') return String(v)
+  return ''
 }
 
 function parseJson(result: { content: { type: string; text?: string }[]; structuredContent?: unknown }): unknown {
@@ -44,16 +42,28 @@ function envOf(s: Raw, cwd: string): string {
   return 'Local'
 }
 
+function prLabel(s: Raw): string {
+  if (!s.prNumber) return ''
+  const state = s.prState ? ' ' + str(s.prState).toLowerCase() : ''
+  return `PR #${str(s.prNumber)}${state}`
+}
+
+function stateOf(s: Raw): string {
+  if (s.isArchived) return 'archived'
+  if (str(s.state)) return str(s.state)
+  return s.isRunning ? 'working' : 'idle'
+}
+
 function toRow(s: Raw, isSelf: boolean): SessionRow {
   const cwd = str(s.cwd)
   const group = s.group && typeof s.group === 'object' ? str((s.group as Raw).name) : ''
-  const pr = s.prNumber ? `PR #${str(s.prNumber)}${s.prState ? ' ' + str(s.prState).toLowerCase() : ''}` : ''
+  const pr = prLabel(s)
   return {
     id: str(s.sessionId),
     title: str(s.title) || '(untitled)',
     cwd,
     env: envOf(s, cwd),
-    state: s.isArchived ? 'archived' : str(s.state) || (s.isRunning ? 'working' : 'idle'),
+    state: stateOf(s),
     group,
     branch: str(s.branch ?? s.worktreeBranch ?? (s.worktree as Raw | undefined)?.branch),
     pr,
@@ -93,7 +103,7 @@ async function gitInfo($: EngineInterface, cwd: string): Promise<GitInfo> {
 async function scanRoot($: EngineInterface): Promise<{ root: string; folders: { path: string; modified: string }[] }> {
   const script = 'R="$HOME/GitHub"; [ -d "$R" ] || exit 0; echo "$R"; '
     + '{ find "$R" -mindepth 1 -maxdepth 1 -type d ! -name ".*"; '
-    + 'find "$R" -mindepth 2 -maxdepth 4 -name .git -prune -exec dirname {} \\; ; } | sort -u | '
+    + String.raw`find "$R" -mindepth 2 -maxdepth 4 -name .git -prune -exec dirname {} \; ; } | sort -u | `
     + 'while read -r d; do printf "%s\t%s\n" "$(stat -f %m "$d" 2>/dev/null || echo 0)" "$d"; done'
   const out = await $.process.run(['sh', '-c', script], { timeoutMs: 8000 })
   const lines = out.stdout.split('\n').filter(Boolean)
@@ -103,6 +113,38 @@ async function scanRoot($: EngineInterface): Promise<{ root: string; folders: { 
     return { path: rest.join('\t'), modified: new Date(Number(m) * 1000).toISOString() }
   }).filter(f => f.path)
   return { root, folders }
+}
+
+// Git details for each local session folder (scratch folders and remote sessions are skipped).
+async function gitForRows($: EngineInterface, rows: SessionRow[]): Promise<Record<string, GitInfo>> {
+  const git: Record<string, GitInfo> = {}
+  for (const cwd of new Set(rows.map(r => r.cwd))) {
+    const local = rows.find(r => r.cwd === cwd)?.env.startsWith('Local')
+    if (cwd && !cwd.includes('/scratch-workspaces/') && local) git[cwd] = await gitInfo($, cwd)
+  }
+  return git
+}
+
+// Folders under ~/GitHub that no session works in (or above, or below).
+async function findIdleFolders($: EngineInterface, rows: SessionRow[], git: Record<string, GitInfo>):
+  Promise<{ root: string; idle: IdleFolder[] }> {
+  const idle: IdleFolder[] = []
+  try {
+    const scan = await scanRoot($)
+    const used = rows.map(r => r.cwd).filter(Boolean)
+    const touches = (p: string) => used.some(c => c === p || c.startsWith(p + '/') || p.startsWith(c + '/'))
+    for (const f of scan.folders.slice(0, 80)) {
+      if (touches(f.path)) continue
+      idle.push({ path: f.path, modified: f.modified, git: git[f.path] ?? await gitInfo($, f.path) })
+    }
+    // A top-level folder whose nested repo is listed is just a container: drop it.
+    const kept = idle.filter(f => f.git.isRepo || !idle.some(o => o.path.startsWith(f.path + '/')))
+    kept.sort((a, b) => b.modified.localeCompare(a.modified))
+    return { root: scan.root, idle: kept }
+  } catch {
+    // No ~/GitHub, or the scan failed: show nothing for it.
+    return { root: '', idle: [] }
+  }
 }
 
 async function refresh($: EngineInterface): Promise<void> {
@@ -115,31 +157,8 @@ async function refresh($: EngineInterface): Promise<void> {
       self = undefined
     }
     const rows = [...(self ? [toRow(self, true)] : []), ...list.map(s => toRow(s, false))]
-    const git: Record<string, GitInfo> = {}
-    for (const cwd of new Set(rows.map(r => r.cwd))) {
-      if (cwd && !cwd.includes('/scratch-workspaces/') && rows.find(r => r.cwd === cwd)?.env.startsWith('Local')) git[cwd] = await gitInfo($, cwd)
-    }
-    // Folders under ~/GitHub that no session works in (or above, or below).
-    const idle: IdleFolder[] = []
-    let root = ''
-    try {
-      const scan = await scanRoot($)
-      root = scan.root
-      const used = rows.map(r => r.cwd).filter(Boolean)
-      const touches = (p: string) => used.some(c => c === p || c.startsWith(p + '/') || p.startsWith(c + '/'))
-      for (const f of scan.folders.slice(0, 80)) {
-        if (touches(f.path)) continue
-        idle.push({ path: f.path, modified: f.modified, git: git[f.path] ?? await gitInfo($, f.path) })
-      }
-      // A top-level folder whose nested repo is listed is just a container: drop it.
-      for (let i = idle.length - 1; i >= 0; i--) {
-        const p = idle[i].path
-        if (!idle[i].git.isRepo && idle.some(o => o.path.startsWith(p + '/'))) idle.splice(i, 1)
-      }
-      idle.sort((a, b) => b.modified.localeCompare(a.modified))
-    } catch {
-      // No ~/GitHub, or the scan failed: show nothing for it.
-    }
+    const git = await gitForRows($, rows)
+    const { root, idle } = await findIdleFolders($, rows, git)
     const at = await $.clock.now()
     await update($, snapshot, () => ({ rows, git, idle, root, at, error: '' }))
   } catch (err) {
@@ -153,12 +172,6 @@ function folderLabel(cwd: string): string {
   if (!cwd) return '(unknown folder)'
   if (cwd.includes('/scratch-workspaces/')) return 'No folder (temporary)'
   return cwd.replace(/^\/Users\/[^/]+/, '~')
-}
-
-function keyOf(row: SessionRow, by: string): string {
-  if (by === 'env') return row.env
-  if (by === 'group') return row.group || 'Ungrouped'
-  return folderLabel(row.cwd)
 }
 
 function ago(iso: string, now: number): string {
@@ -185,11 +198,44 @@ const isActive = (r: SessionRow) => r.state !== 'idle' && r.state !== 'archived'
 const SESSION_HOST = 'https://session.open/'
 
 // Table cells: no pipes or line breaks.
-const cell = (t: string) => t.replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ').trim() || '—'
+const cell = (t: string) => t.replaceAll('|', String.raw`\|`).replace(/[\r\n]+/g, ' ').trim() || '—'
 const linkText = (t: string) => cell(t).replace(/[[\]]/g, '')
 
+// Sort order of states: needs you first, then working, unread, the rest.
+const STATE_RANK: Record<string, number> = { needs_input: 0, failed: 0, working: 1, unread: 2 }
 function rank(r: SessionRow): number {
-  return needsYou(r) ? 0 : r.state === 'working' ? 1 : r.state === 'unread' ? 2 : 3
+  return STATE_RANK[r.state] ?? 3
+}
+
+function prStatus(pr: string): string {
+  if (/merged/.test(pr)) return 'merged'
+  if (/closed/.test(pr)) return 'closed'
+  return 'open'
+}
+
+// A GitHub owner/name remote as a link, or '' if the remote isn't one.
+function repoLink(remote: string): string {
+  return /^[\w.-]+\/[\w.-]+$/.test(remote) ? `[${remote}](https://github.com/${remote})` : ''
+}
+
+function idleRepoCell(g: GitInfo): string {
+  if (!g.isRepo) return 'Not a git repo'
+  if (repoLink(g.remote)) return repoLink(g.remote)
+  return g.remote ? cell(g.remote) : 'Local only (no remote)'
+}
+
+function idleStatus(g: GitInfo): string {
+  if (!g.isRepo) return '—'
+  const notes = [g.changed ? `${g.changed} uncommitted` : 'clean', g.ahead ? `${g.ahead} unpushed` : '']
+  return notes.filter(Boolean).join(', ')
+}
+
+// One row of the "folders with no sessions" table.
+function idleRow(f: IdleFolder, short: (p: string) => string, now: number): string {
+  const g = f.git
+  const branch = g.isRepo ? '`' + cell(g.branch) + '`' : '—'
+  const path = '`' + cell(short(f.path)) + '`'
+  return `| ${path} | ${idleRepoCell(g)} | ${branch} | ${idleStatus(g)} | ${ago(f.modified, now) || '—'} |`
 }
 
 export const register: Register = on => {
@@ -228,10 +274,16 @@ export const register: Register = on => {
       }
     }
     const isChild = (r: SessionRow) => r.sideChat && !!r.startedBy && byId.has(r.startedBy)
+    // A session shows if it, or one of its side chats, matches the filter.
+    const matchesFilter = (r: SessionRow) => {
+      const tests: Record<string, (r: SessionRow) => boolean> = { attention: needsYou, active: isActive }
+      const test = tests[show]
+      if (!test) return true
+      return test(r) || (sidesOf.get(r.id) ?? []).some(test)
+    }
     const main = all
       .filter(r => !isChild(r))
-      .filter(r => (show === 'attention' ? needsYou(r) || (sidesOf.get(r.id) ?? []).some(needsYou)
-        : show === 'active' ? isActive(r) || (sidesOf.get(r.id) ?? []).some(isActive) : true))
+      .filter(matchesFilter)
       .sort((a, b) =>
         (a.group || '~').localeCompare(b.group || '~') ||
         folderLabel(a.cwd).localeCompare(folderLabel(b.cwd)) ||
@@ -241,9 +293,8 @@ export const register: Register = on => {
       if (!r.pr) return '—'
       const num = r.pr.match(/#(\d+)/)?.[1]
       const remote = git[r.cwd]?.remote
-      const status = /merged/.test(r.pr) ? 'merged' : /closed/.test(r.pr) ? 'closed' : 'open'
-      return num && remote && /^[\w.-]+\/[\w.-]+$/.test(remote)
-        ? `[#${num}](https://github.com/${remote}/pull/${num}) ${status}`
+      return num && remote && repoLink(remote)
+        ? `[#${num}](https://github.com/${remote}/pull/${num}) ${prStatus(r.pr)}`
         : cell(r.pr)
     }
     // The folder's GitHub repository (owner/name), read from its origin remote.
@@ -254,12 +305,7 @@ export const register: Register = on => {
       if (!g.isRepo) return 'Not a git repo'
       return g.remote || 'Local only (no remote)'
     }
-    const repoCell = (r: SessionRow) => {
-      const remote = git[r.cwd]?.remote ?? ''
-      return /^[\w.-]+\/[\w.-]+$/.test(remote)
-        ? `[${remote}](https://github.com/${remote})`
-        : cell(repoName(r))
-    }
+    const repoCell = (r: SessionRow) => repoLink(git[r.cwd]?.remote ?? '') || cell(repoName(r))
     const branchCell = (r: SessionRow) => {
       const g = git[r.cwd]
       if (r.branch) return `\`${cell(r.branch)}\``
@@ -270,6 +316,20 @@ export const register: Register = on => {
     }
     const sessionLink = (r: SessionRow, label: string) =>
       r.link ? `[${linkText(label)}](${SESSION_HOST}${encodeURIComponent(r.id)})` : linkText(label)
+    const sidesCell = (r: SessionRow) => {
+      const kids = sidesOf.get(r.id) ?? []
+      if (!kids.length) return '—'
+      const n = kids.filter(needsYou).length
+      const note = n ? ` (${n} need you)` : ''
+      return `${kids.length}${note}`
+    }
+    // A cell of a side chat's row: its title in the first column, its state and last-active time, blanks elsewhere.
+    const sideRowCell = (c: string, i: number, k: SessionRow) => {
+      if (i === 0) return `↳ ${sessionLink(k, k.title.replace(/^btw:\s*/i, '').slice(0, 70))}`
+      if (c === 'state') return STATE_LABEL[k.state] ?? ''
+      if (c === 'active') return ago(k.lastActive, now)
+      return ''
+    }
 
     // ---- columns
     const COLS: Record<string, { title: string; get: (r: SessionRow) => string }> = {
@@ -281,13 +341,10 @@ export const register: Register = on => {
       folder: { title: 'Folder', get: r => r.cwd.includes('/scratch-workspaces/') ? 'No folder (temporary)' : `\`${cell(folderLabel(r.cwd))}\`` },
       branch: { title: 'Branch', get: branchCell },
       pr: { title: 'PR', get: prLink },
-      sides: { title: 'Side chats', get: r => {
-        const kids = sidesOf.get(r.id) ?? []
-        const n = kids.filter(needsYou).length
-        return kids.length ? `${kids.length}${n ? ` (${n} need you)` : ''}` : '—'
-      } },
+      sides: { title: 'Side chats', get: sidesCell },
       active: { title: 'Last active', get: r => ago(r.lastActive, now) || '—' },
     }
+    const col = (c: string) => COLS[c] ?? { title: c, get: () => '' }
     const order = (await read($, columns)).filter(c => COLS[c])
     const hidden = Object.keys(COLS).filter(c => !order.includes(c))
     const by = await read($, groupBy)
@@ -296,16 +353,17 @@ export const register: Register = on => {
     const visible = order.filter(c => c !== by) // the grouped field is already in the section header
 
     // ---- grouping
+    const byFolder = { title: 'Folder', key: (r: SessionRow) => r.cwd.includes('/scratch-workspaces/') ? 'No folder (temporary)' : folderLabel(r.cwd) }
     const GROUPS: Record<string, { title: string; key: (r: SessionRow) => string }> = {
       none: { title: 'None', key: () => 'All sessions' },
-      folder: { title: 'Folder', key: r => r.cwd.includes('/scratch-workspaces/') ? 'No folder (temporary)' : folderLabel(r.cwd) },
+      folder: byFolder,
       repo: { title: 'Repository', key: r => repoName(r) },
-      branch: { title: 'Branch', key: r => r.branch || (git[r.cwd]?.isRepo ? git[r.cwd].branch : 'No branch') },
+      branch: { title: 'Branch', key: r => r.branch || (git[r.cwd]?.isRepo && git[r.cwd]?.branch) || 'No branch' },
       group: { title: 'Group', key: r => r.group || 'Ungrouped' },
       env: { title: 'Environment', key: r => r.env },
       state: { title: 'State', key: r => STATE_LABEL[r.state] ?? r.state },
     }
-    const grouper = GROUPS[by] ?? GROUPS.folder
+    const grouper = GROUPS[by] ?? byFolder
     const sections = new Map<string, SessionRow[]>()
     for (const r of main) {
       const k = grouper.key(r)
@@ -316,16 +374,14 @@ export const register: Register = on => {
 
     const tableFor = (rows: SessionRow[]) => {
       const out = [
-        '| ' + visible.map(c => COLS[c].title).join(' | ') + ' |',
+        '| ' + visible.map(c => col(c).title).join(' | ') + ' |',
         '|' + visible.map(() => '---').join('|') + '|',
       ]
       for (const r of rows) {
-        out.push('| ' + visible.map(c => COLS[c].get(r)).join(' | ') + ' |')
+        out.push('| ' + visible.map(c => col(c).get(r)).join(' | ') + ' |')
         if (withSides) {
           for (const k of (sidesOf.get(r.id) ?? []).sort((a, b) => b.lastActive.localeCompare(a.lastActive))) {
-            out.push('| ' + visible.map((c, i) =>
-              i === 0 ? `↳ ${sessionLink(k, k.title.replace(/^btw:\s*/i, '').slice(0, 70))}`
-                : c === 'state' ? (STATE_LABEL[k.state] ?? '') : c === 'active' ? ago(k.lastActive, now) : '').join(' | ') + ' |')
+            out.push('| ' + visible.map((c, i) => sideRowCell(c, i, k)).join(' | ') + ' |')
           }
         }
       }
@@ -335,8 +391,8 @@ export const register: Register = on => {
     const move = (c: string, d: number) => {
       const i = order.indexOf(c), j = i + d
       if (j < 0 || j >= order.length) return
-      const next = [...order];
-      [next[i], next[j]] = [next[j], next[i]]
+      const next = [...order]
+      next.splice(j, 0, ...next.splice(i, 1))
       return setOrder(next)
     }
 
@@ -355,6 +411,8 @@ export const register: Register = on => {
       const row = byId.get(decodeURIComponent(link.href.slice(SESSION_HOST.length)))
       return row?.link ? $.process.run(['open', row.link]) : undefined
     }
+    const toggleFold = (id: string) =>
+      update($, collapsed, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))
     const sessionHrefs = (rows: SessionRow[]) =>
       rows.flatMap(r => [r, ...(sidesOf.get(r.id) ?? [])]).map(r => `${SESSION_HOST}${encodeURIComponent(r.id)}`)
 
@@ -387,7 +445,7 @@ export const register: Register = on => {
             <Text dimColor>Order and visibility of columns (top = leftmost)</Text>
             {order.map((c, i) => (
               <Box key={`col-${c}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-                <Text>{i + 1}. {COLS[c].title}{c === by ? '  (shown as group heading)' : ''}</Text>
+                <Text>{i + 1}. {col(c).title}{c === by ? '  (shown as group heading)' : ''}</Text>
                 <Box flexDirection="row" gap={1}>
                   <Button key={`up-${c}`} onPress={() => move(c, -1)}>↑</Button>
                   <Button key={`down-${c}`} onPress={() => move(c, 1)}>↓</Button>
@@ -399,7 +457,7 @@ export const register: Register = on => {
               <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
                 <Text dimColor>Hidden:</Text>
                 {hidden.map(c => (
-                  <Button key={`show-col-${c}`} onPress={() => setOrder([...order, c])}>+ {COLS[c].title}</Button>
+                  <Button key={`show-col-${c}`} onPress={() => setOrder([...order, c])}>+ {col(c).title}</Button>
                 ))}
               </Box>
             )}
@@ -424,8 +482,7 @@ export const register: Register = on => {
           return (
             <Box key={`sec-${id}`} flexDirection="column" gap={0.5}>
               {by !== 'none' && (
-                <Button key={`fold-${id}`} plain onPress={() =>
-                  update($, collapsed, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))}>
+                <Button key={`fold-${id}`} plain onPress={() => toggleFold(id)}>
                   <Text bold>
                     {isOpen ? '▾' : '▸'} {grouper.title}: {k}
                     <Text dimColor>  ({rows.length} session{rows.length === 1 ? '' : 's'}{need ? `, ${need} need you` : ''})</Text>
@@ -449,20 +506,11 @@ export const register: Register = on => {
           const table = [
             '| Folder | Repository | Branch | Status | Last changed |',
             '|---|---|---|---|---|',
-            ...list.map(f => {
-              const g = f.git
-              const repo = !g.isRepo ? 'Not a git repo'
-                : /^[\w.-]+\/[\w.-]+$/.test(g.remote) ? `[${g.remote}](https://github.com/${g.remote})`
-                : g.remote ? cell(g.remote) : 'Local only (no remote)'
-              const status = !g.isRepo ? '—'
-                : [g.changed ? `${g.changed} uncommitted` : 'clean', g.ahead ? `${g.ahead} unpushed` : ''].filter(Boolean).join(', ')
-              return `| \`${cell(short(f.path))}\` | ${repo} | ${g.isRepo ? `\`${cell(g.branch)}\`` : '—'} | ${status} | ${ago(f.modified, now) || '—'} |`
-            }),
+            ...list.map(f => idleRow(f, short, now)),
           ].join('\n')
           return (
             <Box key="sec-idle" flexDirection="column" gap={0.5}>
-              <Button key="fold-idle" plain onPress={() =>
-                update($, collapsed, ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]))}>
+              <Button key="fold-idle" plain onPress={() => toggleFold(id)}>
                 <Text bold>
                   {isOpen ? '▾' : '▸'} Folders in {short(snap.root)} with no sessions
                   <Text dimColor>  ({list.length})</Text>
