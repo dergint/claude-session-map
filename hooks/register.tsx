@@ -5,7 +5,12 @@ import type { GitInfo, IdleFolder, SessionRow, Snapshot } from '../types'
 
 const PANE = 'session-map'
 const SERVER = 'ccd_session_mgmt'
-const REFRESH_MS = 20000
+const REFRESH_MS = 60000
+// When a session starts, the app connects its session tools a moment after the mod loads:
+// until then list_sessions fails with this error, so the first refresh waits and retries.
+const NOT_READY = /no connected MCP tool/
+const STARTUP_TRIES = 30
+const STARTUP_WAIT_MS = 1000
 
 const snapshot = atom({ plugin: 'session-map', key: 'snapshot' } as const,
   { rows: [], git: {}, idle: [], root: '', at: 0, error: '' } as Snapshot, { shape: 'snapshot-3' })
@@ -147,7 +152,9 @@ async function findIdleFolders($: EngineInterface, rows: SessionRow[], git: Reco
   }
 }
 
-async function refresh($: EngineInterface): Promise<void> {
+// Reads the sessions into the snapshot. With `quiet`, a "session tools not connected yet" error
+// writes nothing and returns false, so the caller can try again.
+async function refresh($: EngineInterface, quiet = false): Promise<boolean> {
   try {
     const list = parseJson(await $.mcp.call(SERVER, 'list_sessions', { limit: 100 })) as Raw[]
     let self: Raw | undefined
@@ -161,11 +168,24 @@ async function refresh($: EngineInterface): Promise<void> {
     const { root, idle } = await findIdleFolders($, rows, git)
     const at = await $.clock.now()
     await update($, snapshot, () => ({ rows, git, idle, root, at, error: '' }))
+    return true
   } catch (err) {
-    const at = await $.clock.now()
     const msg = err instanceof Error ? err.message : String(err)
+    if (quiet && NOT_READY.test(msg)) return false
+    const at = await $.clock.now()
     await update($, snapshot, old => ({ ...old, at, error: msg }))
+    return true
   }
+}
+
+// The first refresh of a session: retry each second while the session tools connect,
+// then one plain refresh, which shows the error if they never came.
+async function firstRefresh($: EngineInterface): Promise<void> {
+  for (let i = 0; i < STARTUP_TRIES; i++) {
+    if (await refresh($, true)) return
+    await $.clock.sleep(STARTUP_WAIT_MS)
+  }
+  await refresh($)
 }
 
 function folderLabel(cwd: string): string {
@@ -240,13 +260,15 @@ function idleRow(f: IdleFolder, short: (p: string) => string, now: number): stri
 
 export const register: Register = on => {
   let timer: { cancel: () => void } | undefined
+  let starting = true // the timer stays quiet about not-connected-yet until the first refresh is done
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'session-map', description: 'Open the live session map' })
     void $.ui.open({ id: PANE, title: 'Session map' })
-    void refresh($)
+    starting = true
+    void firstRefresh($).finally(() => { starting = false })
     timer?.cancel()
-    timer = await $.clock.every(REFRESH_MS, () => refresh($))
+    timer = await $.clock.every(REFRESH_MS, () => refresh($, starting))
     return next(e)
   })
 

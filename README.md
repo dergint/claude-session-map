@@ -29,7 +29,7 @@ Open it in any session with:
 - **Show:** All · Needs you · Active. **Show side chats** lists each side chat as a ↳ row under its session.
 - **Group by:** None · Folder · Repository · Branch · Group · Environment · State. Each section's heading folds it, and **Expand all / Collapse all** act on every section.
 - **Columns…:** reorder (↑/↓), hide and re-add columns, or reset them.
-- **Refresh**. It also refreshes by itself every 20 seconds.
+- **Refresh**. It also refreshes by itself every minute.
 
 **Folders with no sessions**: a collapsible section listing folders under `~/GitHub` (top level, plus git repos nested up to 4 deep) that no session works in, with repo, branch, git status and last change.
 
